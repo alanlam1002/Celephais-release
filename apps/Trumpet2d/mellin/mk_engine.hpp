@@ -2182,6 +2182,28 @@ inline void Engine::run() {
                         }
                     }
                 }
+                // research round 1245 (MK_INT_CONTOUR=1, default off): the own-contour rule at the INTEGER centres g >= 3 -- radius min(R, half the
+                // distance to the step pencil's nearest root, roots within 1e-6 of the centre skipped), so that a root just outside R (0.42 / 0.43:
+                // the gauge-l4 root 4/n, 1.03-1.12 R below centre 3) leaves no trapezoid alias above the rank threshold (RANK_REL, mk_contour.hpp).
+                // Centre 2 excluded (round 1245 ruling): its rank 2 (the root at the centre and the S2b partner sigma_2 inside R) is by design
+                if (newt == 0 && isint && !iscl && g >= 3.0 - 1e-9 && std::getenv("MK_INT_CONTOUR") && std::string(std::getenv("MK_INT_CONTOUR")) == "1") {
+                    std::vector<int> iax;
+                    {
+                        auto ac = ct::active(g, P_.kofs);
+                        for (int j = 0; j < NB; j++)
+                            if (ac[j]) iax.push_back(j);
+                    }
+                    Vec ev = cl::pencil_roots(Ms, NB, iax, S_.rw, S_.cw);
+                    double dn = 1e300, dr = 0.0;
+                    for (auto& z : ev)
+                        if (std::abs(z) > 1e-6 && std::abs(z) < dn) { dn = std::abs(z); dr = z.real(); }
+                    if (dn / 2 < Rcur_) {
+                        std::printf("    [int contour %.6f] the nearest root %.6f (distance %.4f) -> contour radius %.4f (was %.4f)\n",
+                                    g, g + dr, dn, dn / 2, Rcur_);
+                        Rcur_ = dn / 2;
+                        if (rp_match) rp_.R = Rcur_;
+                    }
+                }
                 if (CL && newt == 0 && (iscl || (!isint && !is_root(g)))) {
                     std::vector<int> iax;
                     {

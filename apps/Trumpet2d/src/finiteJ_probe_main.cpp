@@ -692,6 +692,19 @@ static double g_lsq_wd1 = 1.0;
 // hybrid's sin^2-weighted mode nt-2 q row is dropped (the plain rows 0..nt-3 stay).  Unknowns unchanged; imposed rows +1 (the least-squares
 // freedom 57 -> 56).  Default off: nothing changes.
 static bool g_qf_pad2 = false;
+// CODE ROUND 463 (research round 1342, remedy (c), TRIAL): --qf-endpoint-f -- ONE least-squares outer row <F, QF(u = 0)> = 0 on QF in the
+// compact domain at u = 1/r = 0, F the seven active QF cosine coefficients of sin^2 7th / sin^2 th (ratio 7:12:10:8:6:4:2, normalized; mode 7,
+// pinned by --qf-pad2, weight 0).  Realised as one Eq_int "QFE F" = sum_j w_j QF(x = 1, th_j) over the domain's theta collocation nodes,
+// w = F^T (A^T A)^{-1} A^T with A_jk = cos 2k th_j (k = 0..7: exact on QF's eight modes), registered after the QP7 pins (no defect), and put in
+// dgglse's least-squares set with production's row-max W.  Default off: nothing registered, nothing reclassified.
+static bool g_qf_endF = false;
+// CODE ROUND 463 (research round 1342, MEASUREMENT only): --eqfn-plain-top -- with --qf-pad2, ALSO register the PLAIN EQFN residual's theta
+// mode nt-2 = 7 test (the registered lhs, every radial test, as the retained modes 0..nt-3), for a Jacobian / residual dump of R_7 (REVIEW_M48
+// answer 4's seven-test projection is built from these offline).  --dump-eqfn-groups FILE -- after the evaluation, write the nodal values of
+// EQFN's source groups (the generated defs: principal lap2 D0354, gradient squares D0359, psi-alpha cross D0366, lapse D0376, strain D0380,
+// twist D0353, EQFN = D0383) and the registered lhs LHSQ per domain.  Default off: nothing registered, nothing written.
+static bool g_eqfn_plain_top = false;
+static std::string g_eqfn_groups_out;
 // ROUND 429 (research round 901, task 2): --stageB-lsq-soft-orth LIST -- SOFT truncation holds: the truncation-orthogonality rows
 // "SBO #k" with k in LIST (comma-separated indices / ranges a-b) move from dgglse's IMPOSED set into its LEAST-SQUARES set, with the same
 // row-max W as every least-squares row; the others stay imposed.  Default empty: nothing changes.
@@ -856,7 +869,8 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
                     rw.row < m && ((std::get<0>(EI[rw.eq_index]).rfind("SBM", 0) == 0 &&
                     !(g_lsq_impose_qb && std::get<0>(EI[rw.eq_index]).rfind("SBM QB ", 0) == 0)) || lsq_sbt_row(std::get<0>(EI[rw.eq_index])) ||
                     lsq_soft_orth_row(std::get<0>(EI[rw.eq_index])) ||
-                    (g_eq_axis_row && std::get<0>(EI[rw.eq_index]).rfind("AXQ ", 0) == 0))) {
+                    (g_eq_axis_row && std::get<0>(EI[rw.eq_index]).rfind("AXQ ", 0) == 0) ||
+                    (g_qf_endF && std::get<0>(EI[rw.eq_index]).rfind("QFE ", 0) == 0))) {   // research round 1342: remedy (c)
                     ism[rw.row] = 1;
                     const std::string& lb = std::get<0>(EI[rw.eq_index]);
                     if (g_lsq_wd1 != 1.0 && lb.rfind("SBM ", 0) == 0 && lb.find(" d1 ") != std::string::npos) ism[rw.row] = 2;
@@ -2184,6 +2198,9 @@ int main(int argc, char** argv)
         else if (k == "--eq-axis-row") g_eq_axis_row = true;
         else if (k == "--eq-axis-swap") g_eq_axis_swap = true;
         else if (k == "--qf-pad2") g_qf_pad2 = true;
+        else if (k == "--qf-endpoint-f") g_qf_endF = true;
+        else if (k == "--eqfn-plain-top") g_eqfn_plain_top = true;      // research round 1342: measurement only
+        else if (k == "--dump-eqfn-groups") g_eqfn_groups_out = argv[++i]; // research round 1342: measurement only          // research round 1342: remedy (c) trial (see g_qf_endF)
         else if (k == "--stageB-lsq-wd1") g_lsq_wd1 = std::stod(argv[++i]);
         else if (k == "--stageB-lsq-soft-orth") {                       // round 429: "a-b,c,..." -> the SBO indices
             std::stringstream ss(argv[++i]);
@@ -4858,8 +4875,13 @@ int main(int argc, char** argv)
                     if (std::string(ename) == "EQFN") eqaxis_lhs[d] = lhs;      // round 423: --eq-axis-row reads the registered lhs
                     if (eqfnhybrid && std::string(ename) == "EQFN") {
                         syst.add_eq_inside_window(d, (lhs + " = 0").c_str(), 0, ntheta - 3);
+                        if (!g_eqfn_groups_out.empty()) syst.add_def(d, ("LHSQ = " + lhs).c_str());   // research round 1342 (measurement)
                         if (g_qf_pad2) {                                 // round 424: the sin^2-weighted top row dropped
                             if (d == 0 && rank == 0) std::cout << "#  --qf-pad2: EQFN plain at modes 0.." << ntheta - 3 << " only (the sin^2-weighted mode " << ntheta - 2 << " row dropped)\n";
+                            if (g_eqfn_plain_top) {                      // research round 1342 (measurement): the plain mode-7 test
+                                syst.add_eq_inside_window(d, (lhs + " = 0").c_str(), ntheta - 2, ntheta - 2);
+                                if (d == 0 && rank == 0) std::cout << "#  --eqfn-plain-top: the PLAIN EQFN test at mode " << ntheta - 2 << " also registered (measurement)\n";
+                            }
                             continue;
                         }
                         syst.add_eq_inside_window(d, ("multsint(multsint(" + lhs + ")) = 0").c_str(), ntheta - 2, ntheta - 2);
@@ -6255,6 +6277,35 @@ int main(int argc, char** argv)
             if (rank == 0) std::cout << "#  --qf-pad2: " << npin << " pins of q~'s theta mode " << ntheta - 2 << " (Eq_int QP7, imposed)\n";
             emit("FJPQ_pins", npin);
         }
+        if (g_qf_endF) {                          // research round 1342: remedy (c), the F-moment of QF at u = 0 (see g_qf_endF)
+            if (!g_qf_pad2 || !stageBlsq) { std::cerr << "FATAL: --qf-endpoint-f needs --qf-pad2 and --stageB-lsq\n"; return 1; }
+            const int nk = ntheta - 1;                                  // QF's active cosine modes k = 0..nt-2 (mode nt-2 pinned to 0)
+            std::vector<double> Fw(nk, 0.0);
+            {   // sin^2 7th / sin^2 th = 7 + 2 sum_{k=1..6} (7 - k) cos 2k th: the ratio (7, 12, 10, 8, 6, 4, 2), mode nt-2 = 7 zero
+                const int N = ntheta - 2;
+                double nrm = 0;
+                for (int k = 0; k < N; k++) { Fw[k] = k == 0 ? N : 2.0 * (N - k); nrm += Fw[k] * Fw[k]; }
+                for (int k = 0; k < N; k++) Fw[k] /= std::sqrt(nrm);
+            }
+            // the row: sum_k F_k (QF's theta-mode-k coefficient on the outer boundary, u = 0) -- Kadath's Ope_mode, as the matching rows
+            // read their keys at r_m (Ope_mode on INNER_BC); names carry one trailing space (trim_spaces, round 336)
+            char qfn[16];
+            Kadath::trim_spaces(qfn, "QF");
+            std::vector<Kadath::Ope_eq*> ops;
+            for (int k = 0; k < nk; k++) {
+                if (Fw[k] == 0.0) continue;
+                Index pos_cf(space.get_domain(dtop)->get_nbr_coefs());
+                pos_cf.set(1) = k;
+                ops.push_back(new Ope_wscale(&syst, Fw[k], new Kadath::Ope_mode(&syst, OUTER_BC, pos_cf, 0.0, syst.give_ope(dtop, qfn, OUTER_BC))));
+            }
+            EqIntAdd::add_sum(syst, dtop, "QFE F", ops);
+            if (rank == 0) {
+                std::cout << "#  --qf-endpoint-f: one least-squares row <F, QF(u = 0)> = 0 in domain " << dtop << " (Eq_int QFE F, OUTER_BC modes); F =";
+                for (int k = 0; k < nk; k++) std::cout << " " << std::setprecision(6) << Fw[k];
+                std::cout << "\n";
+            }
+            emit("FJPQ_endpoint_rows", 1);
+        }
         if (g_eq_axis_swap) {                     // round 440 (see g_eq_axis_swap): the AXS rows, imposed (default classification)
             if (!eqfnplain || !stageBlsq || g_eq_axis_row) { std::cerr << "FATAL: --eq-axis-swap needs --eqfn-hybrid and --stageB-lsq (and not --eq-axis-row)\n"; return 1; }
             int nax = 0;
@@ -7241,6 +7292,20 @@ int main(int argc, char** argv)
     // the max readout uses -- one evaluation, two readouts, no chance of the
     // dump and the printed max being different objects.
     std::ofstream eqf;
+    if (!g_eqfn_groups_out.empty() && rank == 0) {      // research round 1342 (measurement): EQFN's source groups, nodal
+        std::ofstream gf(g_eqfn_groups_out);
+        gf << "# EQFN source groups (nodal): G name d i j r theta value\n" << std::setprecision(17);
+        for (const char* gn : {"D0354", "D0359", "D0366", "D0376", "D0380", "D0353", "D0383", "LHSQ"})
+            for (int d = 0; d <= dtop; d++) {
+                const Val_domain& v = syst.give_val_def_scalar_domain(gn, d);
+                Index idx(space.get_domain(d)->get_nbr_points());
+                do {
+                    gf << "G " << gn << " " << d << " " << idx(0) << " " << idx(1) << " " << t.pts[d][idx(0)].r << " "
+                       << space.get_domain(d)->get_coloc(2)(idx(1)) << " " << v(idx) << "\n";
+                } while (idx.inc());
+            }
+        std::cout << "# EQFN source groups written to " << g_eqfn_groups_out << "\n";
+    }
     if (!eqvalsout.empty() && rank == 0) {
         eqf.open(eqvalsout);
         eqf << "# equation residuals written by finiteJ_probe --dump-eqvals\n";

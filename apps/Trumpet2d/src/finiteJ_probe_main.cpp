@@ -705,6 +705,22 @@ static bool g_qf_endF = false;
 // twist D0353, EQFN = D0383) and the registered lhs LHSQ per domain.  Default off: nothing registered, nothing written.
 static bool g_eqfn_plain_top = false;
 static std::string g_eqfn_groups_out;
+// CODE ROUND 463 (research round 1345 (1), TRIAL): --qf-seven-test -- the SEVEN-TEST q PROJECTION (REVIEW_M48 answer 4, M50).  With --qf-pad2,
+// the PLAIN EQFN mode-7 test is registered as well (as --eqfn-plain-top) and, in the least-squares step (app_lsq), per (domain, radial test m)
+// the seven retained EQFN tests R_k (k = 0..6) are replaced by  2 R_0 - R_7  and  R_j - R_7 (j = 1..6)  -- Jacobian rows and residual alike,
+// BEFORE production's row-max equilibration -- and the plain mode-7 rows themselves are zeroed (least-squares set, weight 0): row-neutral,
+// 539 for 539 at 0.42 r43; the 78 QP7 pins kept.  R_k = the registered lhs' Kadath COS_EVEN coefficient k of the 9-node interpolant (aliased,
+// round 1342 item 1).  Rows located from the row metadata: per domain the two EQFN Eq_inside equations, the window 0..6 first (mode-major,
+// local row = k nr' + m), the plain top second (local row = m).  STAGEB_LSQ_SEVEN_DUMP=FILE (premise check): the recombined, equilibrated rows
+// written at the first least-squares step, and NO step taken.  Default off: nothing registered, nothing recombined.
+static bool g_qf_seven = false;
+static struct { std::vector<int> tgt, src7, top; std::vector<double> ck; bool built = false; } g_seven;
+static void seven_build(Kadath::System_of_eqs& syst, int m, int rank);
+static void seven_apply(double* F)                     // one residual vector or Jacobian column (length m), in place
+{
+    for (size_t i = 0; i < g_seven.tgt.size(); i++) F[g_seven.tgt[i]] = g_seven.ck[i] * F[g_seven.tgt[i]] - F[g_seven.src7[i]];
+    for (int r : g_seven.top) F[r] = 0.0;
+}
 // ROUND 429 (research round 901, task 2): --stageB-lsq-soft-orth LIST -- SOFT truncation holds: the truncation-orthogonality rows
 // "SBO #k" with k in LIST (comma-separated indices / ranges a-b) move from dgglse's IMPOSED set into its LEAST-SQUARES set, with the same
 // row-max W as every least-squares row; the others stay imposed.  Default empty: nothing changes.
@@ -757,6 +773,43 @@ static int g_lsq_echeck_ncols = 12;
 struct VarDoublePeek : Kadath::System_of_eqs {
     static const std::vector<std::string>& names(const Kadath::System_of_eqs& s) { return s.*(&VarDoublePeek::names_var_double); }
 };
+static void seven_build(Kadath::System_of_eqs& syst, int m, int rank)        // research round 1345 (1): locate the rows once (every rank)
+{
+    if (g_seven.built) return;
+    std::vector<Kadath::System_of_eqs::RowMetadata> rmeta;
+    syst.classify_equation_row_metadata(rmeta);
+    const auto& EL = EqListPeek::eqs(syst);
+    std::map<int, std::map<int, std::vector<std::pair<int, int>>>> by;       // domain -> EQFN equation index -> (local row, row)
+    for (const auto& rw : rmeta) {
+        if (rw.equation_type != "Eq_inside" || rw.eq_index < 0 || rw.eq_index >= static_cast<int>(EL.size()) || rw.row < 0 || rw.row >= m) continue;
+        const std::string& en = std::get<0>(EL[rw.eq_index]);
+        if (en.find("EQFN") == std::string::npos || en.rfind("multsint(multsint(", 0) == 0) continue;
+        by[std::get<1>(EL[rw.eq_index])][rw.eq_index].push_back({rw.eq_local_row, rw.row});
+    }
+    for (auto& [d, eqs] : by) {
+        if (eqs.size() != 2)
+            throw std::runtime_error("--qf-seven-test: domain " + std::to_string(d) + ": " + std::to_string(eqs.size()) + " EQFN equations, not 2");
+        const auto& win = eqs.begin()->second;                                // registered first: the window 0..nt-3
+        const auto& top = std::next(eqs.begin())->second;                     // then the plain mode nt-2
+        const int nrr = static_cast<int>(top.size());
+        if (static_cast<int>(win.size()) != 7 * nrr)
+            throw std::runtime_error("--qf-seven-test: domain " + std::to_string(d) + ": window rows " + std::to_string(win.size()) + " != 7 x " + std::to_string(nrr));
+        std::vector<int> wr(7 * nrr, -1), tr(nrr, -1);
+        for (const auto& [loc, r] : win) if (loc >= 0 && loc < 7 * nrr) wr[loc] = r;
+        for (const auto& [loc, r] : top) if (loc >= 0 && loc < nrr) tr[loc] = r;
+        for (int k = 0; k < 7; k++)
+            for (int q = 0; q < nrr; q++) {
+                if (wr[k * nrr + q] < 0 || tr[q] < 0) throw std::runtime_error("--qf-seven-test: unmapped EQFN row");
+                g_seven.tgt.push_back(wr[k * nrr + q]);
+                g_seven.src7.push_back(tr[q]);
+                g_seven.ck.push_back(k == 0 ? 2.0 : 1.0);
+            }
+        for (int r : tr) g_seven.top.push_back(r);
+        if (rank == 0) std::cout << "#  --qf-seven-test: domain " << d << ": " << 7 * nrr << " retained EQFN tests -> 2 R0 - R7, Rj - R7 (" << nrr
+                                 << " radial tests); " << nrr << " plain mode-7 rows zeroed (least squares, weight 0)\n";
+    }
+    g_seven.built = true;
+}
 static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int it, int rank)
 {
     if (g_sb_pre) g_sb_pre();
@@ -765,8 +818,14 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
 #endif
     int nproc = 1;
     MPI_Comm_size(MPI_COMM_WORLD, &nproc);
-    const Kadath::Array<double> sec(syst.sec_member());
+    Kadath::Array<double> sec(syst.sec_member());
     const int n = syst.get_nbr_unknowns(), m = sec.get_size(0);
+    if (g_qf_seven) { seven_build(syst, m, rank); seven_apply(sec.set_data()); }   // research round 1345 (1)
+    auto secm = [&]() {                                         // the residual as this step's rows (recombined under --qf-seven-test)
+        Kadath::Array<double> F_(syst.sec_member());
+        if (g_qf_seven) seven_apply(F_.set_data());
+        return F_;
+    };
     err = 0.0;
     for (int r = 0; r < m; r++) err = std::max(err, std::fabs(sec(r)));
     if (rank == 0) std::cout << "#  lsq step " << it << ": max|resid| before " << std::setprecision(10) << err << "  (" << m << " rows x "
@@ -846,6 +905,8 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
         if (g_sb_pre) g_sb_pre();
         if (rank == 0) std::cout << "#  lsq step " << it << ": columns by central differences (h " << g_lsq_fdh << "):" << done_ << "\n";
     }
+    if (g_qf_seven && rank == 0)                                    // research round 1345 (1): the seven-test rows, every column
+        for (int c = 0; c < n; c++) seven_apply(&A[static_cast<size_t>(c) * m]);
     Kadath::Array<double> X(n);
     std::vector<double> R0(m, 1.0);
     double phi0 = 0;
@@ -900,6 +961,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
             }
             if (it == 0) std::cout << "#  lsq: --eq-axis-swap: " << ndrop << " E_q theta-mode-0 rows dropped (least-squares set, weight 0); the AXS rows imposed\n";
         }
+        if (g_qf_seven) for (int r : g_seven.top) ism[r] = 5;        // research round 1345 (1): the zeroed plain mode-7 rows, least squares
         std::vector<int> im, ic;
         for (int r = 0; r < m; r++) (ism[r] ? im : ic).push_back(r);
         g_lsq_ism.assign(ism.begin(), ism.end());                       // (research round 1077: the alpha-scan's row classes)
@@ -935,6 +997,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
             for (int r = 0; r < m; r++) if (ism[r] == 2) { R0[r] *= g_lsq_wd1; nd1++; }
             if (it == 0) std::cout << "#  lsq: --stageB-lsq-wd1 " << g_lsq_wd1 << ": " << nd1 << " matching d1 rows reweighted\n";
         }
+        if (g_qf_seven) for (int r : g_seven.top) R0[r] = 0.0;        // research round 1345 (1): weight 0
         if (g_lsq_wfix) {                                              // research round 1089: W from the solve's first Jacobian
             static std::vector<double> R0_fix;
             if (R0_fix.size() != static_cast<size_t>(m)) {
@@ -992,7 +1055,22 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
         phi0 = std::sqrt(phi0);
         std::cout << "#  lsq step " << it << ": ||W F|| " << std::setprecision(6) << phi0 << ";  matching rows " << mm << " (max|F| "
                   << fm << ", ||W F||_m " << std::sqrt(wm2) << "), imposed rows " << p << " (max|F| " << fc << ")\n";
-        if (!(p <= n && n <= mm + p)) {
+        bool seven_stop = false;
+        if (g_qf_seven && std::getenv("STAGEB_LSQ_SEVEN_DUMP")) {     // research round 1345 (1): the premise check -- the recombined, equilibrated
+            std::ofstream fs(std::getenv("STAGEB_LSQ_SEVEN_DUMP"));      // rows (W A and W F as dgglse receives them, before the column scaling)
+            fs << std::setprecision(17) << "# seven-test rows: S row src7 ck W W*F ; J row col W*A ; T zeroed-row\n";
+            for (size_t q = 0; q < g_seven.tgt.size(); q++) {
+                const int r = g_seven.tgt[q];
+                fs << "S " << r << " " << g_seven.src7[q] << " " << g_seven.ck[q] << " " << R0[r] << " " << R0[r] * sec(r) << "\n";
+                for (int c = 0; c < n; c++) { const double v_ = Aat(r, c); if (v_ != 0.0) fs << "J " << r << " " << c << " " << R0[r] * v_ << "\n"; }
+            }
+            for (int r : g_seven.top) fs << "T " << r << "\n";
+            std::cout << "#  lsq: --qf-seven-test: STAGEB_LSQ_SEVEN_DUMP written (" << g_seven.tgt.size() << " rows); NO step (premise check)\n";
+            seven_stop = true;
+        }
+        if (seven_stop) {
+            fail = 1;
+        } else if (!(p <= n && n <= mm + p)) {
             std::cout << "#  lsq: dimensions p " << p << " <= n " << n << " <= mm + p " << mm + p << " violated\n";
             fail = 1;
         } else {
@@ -1073,7 +1151,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
         };
         auto Fnow = [&](std::vector<double>& Fv) {
             if (g_sb_pre) g_sb_pre();
-            const Kadath::Array<double> Fk(syst.sec_member());
+            const Kadath::Array<double> Fk(secm());
             Fv.resize(m);
             for (int r = 0; r < m; r++) Fv[r] = Fk(r);
         };
@@ -1110,7 +1188,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
         MPI_Bcast(pick.data(), static_cast<int>(pick.size()), MPI_INT, 0, MPI_COMM_WORLD);
         const auto& vn = VarDoublePeek::names(syst);
         std::string done_;
-        for (int c : pick) if (c >= 0) { fd_column(c, g_lsq_fdh); done_ += " " + (c < static_cast<int>(vn.size()) ? vn[c] : std::to_string(c)); }
+        for (int c : pick) if (c >= 0) { fd_column(c, g_lsq_fdh); if (g_qf_seven && rank == 0) seven_apply(&A[static_cast<size_t>(c) * m]); done_ += " " + (c < static_cast<int>(vn.size()) ? vn[c] : std::to_string(c)); }
         if (g_sb_pre) g_sb_pre();
         if (rank == 0) std::cout << "#  lsq step " << it << ": E-check failed: columns carrying the step by central differences (h " << g_lsq_fdh
                                  << "):" << done_ << "; the step re-solved\n";
@@ -1133,7 +1211,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
     };
     auto phi = [&]() {
         if (g_sb_pre) g_sb_pre();
-        const Kadath::Array<double> F(syst.sec_member());
+        const Kadath::Array<double> F(secm());
         double s = 0;
         for (int r = 0; r < m; r++) s += (R0[r] * F(r)) * (R0[r] * F(r));
         s = std::sqrt(s);
@@ -1190,7 +1268,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
         auto Fat = [&](double a, std::vector<double>& F) {
             applyX(a);
             if (g_sb_pre) g_sb_pre();
-            const Kadath::Array<double> Fk(syst.sec_member());
+            const Kadath::Array<double> Fk(secm());
             F.resize(m);
             for (int r = 0; r < m; r++) F[r] = Fk(r);
         };
@@ -1249,7 +1327,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
             };
             auto Fnow = [&](std::vector<double>& F) {
                 if (g_sb_pre) g_sb_pre();
-                const Kadath::Array<double> Fk(syst.sec_member());
+                const Kadath::Array<double> Fk(secm());
                 F.resize(m);
                 for (int r = 0; r < m; r++) F[r] = Fk(r);
             };
@@ -1324,7 +1402,7 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
     }
     auto trial_groups = [&](const std::string& tag) {
         if (!tg_on || rank != 0) return;
-        const Kadath::Array<double> F(syst.sec_member());
+        const Kadath::Array<double> F(secm());
         std::map<std::string, double> G;
         for (int r = 0; r < m; r++) G[tgrp[r]] += (R0[r] * F(r)) * (R0[r] * F(r));
         std::vector<std::pair<double, std::string>> v;
@@ -2200,6 +2278,7 @@ int main(int argc, char** argv)
         else if (k == "--qf-pad2") g_qf_pad2 = true;
         else if (k == "--qf-endpoint-f") g_qf_endF = true;
         else if (k == "--eqfn-plain-top") g_eqfn_plain_top = true;      // research round 1342: measurement only
+        else if (k == "--qf-seven-test") g_qf_seven = true;             // research round 1345 (1): the seven-test projection trial
         else if (k == "--dump-eqfn-groups") g_eqfn_groups_out = argv[++i]; // research round 1342: measurement only          // research round 1342: remedy (c) trial (see g_qf_endF)
         else if (k == "--stageB-lsq-wd1") g_lsq_wd1 = std::stod(argv[++i]);
         else if (k == "--stageB-lsq-soft-orth") {                       // round 429: "a-b,c,..." -> the SBO indices
@@ -4878,7 +4957,7 @@ int main(int argc, char** argv)
                         if (!g_eqfn_groups_out.empty()) syst.add_def(d, ("LHSQ = " + lhs).c_str());   // research round 1342 (measurement)
                         if (g_qf_pad2) {                                 // round 424: the sin^2-weighted top row dropped
                             if (d == 0 && rank == 0) std::cout << "#  --qf-pad2: EQFN plain at modes 0.." << ntheta - 3 << " only (the sin^2-weighted mode " << ntheta - 2 << " row dropped)\n";
-                            if (g_eqfn_plain_top) {                      // research round 1342 (measurement): the plain mode-7 test
+                            if (g_eqfn_plain_top || g_qf_seven) {        // research round 1342 (measurement) / 1345 (1): the plain mode-7 test
                                 syst.add_eq_inside_window(d, (lhs + " = 0").c_str(), ntheta - 2, ntheta - 2);
                                 if (d == 0 && rank == 0) std::cout << "#  --eqfn-plain-top: the PLAIN EQFN test at mode " << ntheta - 2 << " also registered (measurement)\n";
                             }
@@ -6277,6 +6356,7 @@ int main(int argc, char** argv)
             if (rank == 0) std::cout << "#  --qf-pad2: " << npin << " pins of q~'s theta mode " << ntheta - 2 << " (Eq_int QP7, imposed)\n";
             emit("FJPQ_pins", npin);
         }
+        if (g_qf_seven && (!g_qf_pad2 || !stageBlsq)) { std::cerr << "FATAL: --qf-seven-test needs --qf-pad2 and --stageB-lsq\n"; return 1; }
         if (g_qf_endF) {                          // research round 1342: remedy (c), the F-moment of QF at u = 0 (see g_qf_endF)
             if (!g_qf_pad2 || !stageBlsq) { std::cerr << "FATAL: --qf-endpoint-f needs --qf-pad2 and --stageB-lsq\n"; return 1; }
             const int nk = ntheta - 1;                                  // QF's active cosine modes k = 0..nt-2 (mode nt-2 pinned to 0)

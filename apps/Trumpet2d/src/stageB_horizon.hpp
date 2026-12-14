@@ -36,6 +36,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <sstream>
+#include <iomanip>
+#include <iostream>
 #include <vector>
 #if defined(TRUMPET_STAGEB_NG10)
 #include "stageB_gen_c3_ng10.hpp" // round 425: the 10-grade module
@@ -168,6 +171,15 @@ inline double fp(const Kadath::Val_domain& v)
     const double* p = c.get_data();
     for (int i = 0; i < n; i++) s += p[i] * (1.0 + 1e-3 * i);
     return s;
+}
+// CODE ROUND 463 (research rounds 1357 / 1363, SOLVER_S2's cache risk; side build only, DEFAULT OFF): STAGEB_CACHE_AUDIT=1 -- at every cache
+// HIT of the horizon (HZShared::sync) and axial (Ope_kbphi) caches, the cached quantities are recomputed FRESH from the current inputs
+// (identical inputs, a snapshot of every member the rebuild touches, restored afterwards: the solver's path is unchanged) and the
+// discrepancy is logged, value and lane by lane ("#  CACHEAUDIT ...").  Unset: nothing here runs.
+inline bool cache_audit_on()
+{
+    static const int v = [] { const char* e = std::getenv("STAGEB_CACHE_AUDIT"); return (e && std::string(e) == "1") ? 1 : 0; }();
+    return v == 1;
 }
 
 struct HZShared {
@@ -435,6 +447,62 @@ struct HZShared {
         nbuild++;
         tbuild += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
+    // round 1363 (STAGEB_CACHE_AUDIT=1): a value-cache hit -- the cached val (and the lanes the solver will use: the cached dval when the lane
+    // fingerprints also hit, else lanes built from the cached G) against a FRESH rebuild from the current inputs; every member the rebuild
+    // touches is snapshot and restored, so the solver's path is unchanged
+    long naudit = 0;
+    std::vector<std::vector<double>> lanes_from(const std::vector<Kadath::Term_eq>& T, int nl, const std::vector<double>& Gm) const
+    {
+        const int nrow = static_cast<int>(w.size());
+        std::vector<std::vector<double>> out(nrow, std::vector<double>(nl, 0.0));
+        for (int l = 0; l < nl; l++)
+            for (int a = 0; a < 36; a++) {
+                if (!T[a].has_der_t(l)) continue;
+                const Kadath::Val_domain& d = vd(T[a].get_der_t(l), dom);
+                if (d.check_if_zero()) continue;
+                for (int m = 0; m < NTH; m++) {
+                    const double dj = at(d, num[m]);
+                    if (dj == 0.0) continue;
+                    for (int q = 0; q < nrow; q++) out[q][l] += Gm[(static_cast<size_t>(q) * NTH + m) * 36 + a] * dj;
+                }
+            }
+        return out;
+    }
+    void audit_hit(int nl, bool newder)
+    {
+        naudit++;
+        std::vector<Kadath::Term_eq> T;
+        T.reserve(36);
+        for (auto& o : jet) T.push_back(o->action());
+        const auto rH_s = rH, val_s = val, G_s = G, A0_s = A0, B0_s = B0, C0_s = C0, Ab_s = Ab, xith_s = xith, rHprev_s = rHprev;
+        const auto nodesv_s = nodesv, drHhist_s = drHhist, svmin_s = svmin;
+        const auto Jt_s = Jt;
+        const auto nker_s = nker;
+        const double drH_s = drH, tbuild_s = tbuild, xHspread_s = xHspread, fres_s = fres;
+        const long nbuild_s = nbuild;
+        const std::vector<std::vector<double>> used = (nl > 0) ? (newder ? lanes_from(T, nl, G_s) : dval) : std::vector<std::vector<double>>();
+        rebuild(T);
+        double dv = 0, vm = 0;
+        for (size_t q = 0; q < val.size(); q++) { dv = std::max(dv, std::fabs(val[q] - val_s[q])); vm = std::max(vm, std::fabs(val[q])); }
+        std::ostringstream ls;
+        if (nl > 0) {
+            const auto fresh = lanes_from(T, nl, G);
+            for (int l = 0; l < nl; l++) {
+                double dl = 0, lm = 0;
+                for (size_t q = 0; q < fresh.size(); q++) {
+                    const double u = (q < used.size() && l < static_cast<int>(used[q].size())) ? used[q][l] : 0.0;
+                    dl = std::max(dl, std::fabs(fresh[q][l] - u)); lm = std::max(lm, std::fabs(fresh[q][l]));
+                }
+                ls << " L" << l << " " << dl << "/" << lm;
+            }
+        }
+        std::cout << "#  CACHEAUDIT HZ dom " << dom << " call " << ncall << " hit " << naudit << ": value max|cached - fresh| " << std::setprecision(6)
+                  << dv << " (max|fresh| " << vm << "); lanes " << nl << (nl > 0 ? (newder ? " (rebuilt from cached G)" : " (cached)") : "")
+                  << " max|used - fresh| / max|fresh|:" << ls.str() << "\n";
+        rH = rH_s; val = val_s; G = G_s; A0 = A0_s; B0 = B0_s; C0 = C0_s; Ab = Ab_s; xith = xith_s; rHprev = rHprev_s;
+        nodesv = nodesv_s; drHhist = drHhist_s; svmin = svmin_s; Jt = Jt_s; nker = nker_s;
+        drH = drH_s; tbuild = tbuild_s; xHspread = xHspread_s; fres = fres_s; nbuild = nbuild_s;
+    }
     // called by every horizon-row Ope: rebuild on a new state, derivative lanes on new lanes
     void sync()
     {
@@ -451,6 +519,7 @@ struct HZShared {
                 if (B[k].has_der_t(l)) fd[l] += (k + 1.0) * fp(vd(B[k].get_der_t(l), dom));
         const bool newval = !built || f != fval;
         const bool newder = nl > 0 && (newval || nl != nlanes || fd != fder);
+        if (cache_audit_on() && built && !newval) audit_hit(nl, newder);   // round 1363: STAGEB_CACHE_AUDIT=1 (default off)
         if (!newval && !newder) return;
         std::vector<Kadath::Term_eq> T;
         T.reserve(36);
@@ -540,6 +609,55 @@ class Ope_kbphi : public Kadath::Ope_eq {
             for (int k = 0; k < nu; k++) pu[i].push_back(pt(1.0 / uq[k], tq[i]));
         }
     }
+    // round 1363 (STAGEB_CACHE_AUDIT=1, default off): at a value-cache hit, the value and every lane recomputed from FRESH point values of
+    // the current inputs (the cached arrays untouched), against what the solver used (cached value; lanes built on the cached arrays)
+    mutable long naudit = 0;
+    void audit_kb(const Kadath::Term_eq& TH, const Kadath::Term_eq& TS, const Kadath::Term_eq& TB, const Kadath::Term_eq& TT,
+                  const Kadath::Val_domain& ph, const Kadath::Val_domain& ps, const Kadath::Val_domain& qb, const Kadath::Val_domain& qt,
+                  int nl, const std::vector<double>* used) const
+    {
+        naudit++;
+        const int nth = static_cast<int>(tq.size()), nu = static_cast<int>(uq.size());
+        std::vector<double> om2(nth, 0.0), I(nth, 0.0), PHv(static_cast<size_t>(nth) * nu), PSv(PHv.size()), omv(PHv.size());
+        double lastf = 0;
+        for (int i = 0; i < nth; i++) {
+            const double sn = std::sin(tq[i]), c = std::cos(tq[i]);
+            om2[i] = 4 * c * at(qb, p2[i]) + sn * at(qt, p2[i]) + 6 * J;
+            for (int k = 0; k < nu; k++) {
+                const Kadath::Point& p = pu[i][k];
+                const size_t ik = static_cast<size_t>(i) * nu + k;
+                PHv[ik] = at(ph, p); PSv[ik] = at(ps, p); omv[ik] = 4 * c * at(qb, p) + sn * at(qt, p) + 6 * J;
+                I[i] += wu[k] * uq[k] * uq[k] / std::pow(PSv[ik], 4) * PHv[ik] * omv[ik];
+            }
+            lastf += M_PI * wt[i] * sn * sn * sn * om2[i] * I[i];
+        }
+        std::ostringstream ls;
+        for (int l = 0; l < nl; l++) {
+            const Kadath::Val_domain* dH = TH.has_der_t(l) && !vd(TH.get_der_t(l), d2).check_if_zero() ? &vd(TH.get_der_t(l), d2) : nullptr;
+            const Kadath::Val_domain* dS = TS.has_der_t(l) && !vd(TS.get_der_t(l), d2).check_if_zero() ? &vd(TS.get_der_t(l), d2) : nullptr;
+            const Kadath::Val_domain* dB = TB.has_der_t(l) && !vd(TB.get_der_t(l), d2).check_if_zero() ? &vd(TB.get_der_t(l), d2) : nullptr;
+            const Kadath::Val_domain* dT = TT.has_der_t(l) && !vd(TT.get_der_t(l), d2).check_if_zero() ? &vd(TT.get_der_t(l), d2) : nullptr;
+            double dvf = 0;
+            if (dH || dS || dB || dT)
+                for (int i = 0; i < nth; i++) {
+                    const double sn = std::sin(tq[i]), c = std::cos(tq[i]);
+                    double dI = 0;
+                    for (int k = 0; k < nu; k++) {
+                        const Kadath::Point& p = pu[i][k];
+                        const size_t ik = static_cast<size_t>(i) * nu + k;
+                        const double dPH = dH ? at(*dH, p) : 0.0, dPS = dS ? at(*dS, p) : 0.0;
+                        const double dom_ = (dB ? 4 * c * at(*dB, p) : 0.0) + (dT ? sn * at(*dT, p) : 0.0);
+                        const double g = wu[k] * uq[k] * uq[k] / std::pow(PSv[ik], 4);
+                        dI += g * (dPH * omv[ik] + PHv[ik] * dom_ - 4 * PHv[ik] * omv[ik] * dPS / PSv[ik]);
+                    }
+                    const double dom2 = (dB ? 4 * c * at(*dB, p2[i]) : 0.0) + (dT ? sn * at(*dT, p2[i]) : 0.0);
+                    dvf += M_PI * wt[i] * sn * sn * sn * (dom2 * I[i] + om2[i] * dI);
+                }
+            ls << " L" << l << " " << std::fabs(dvf - (*used)[l]) << "/" << std::fabs(dvf);
+        }
+        std::cout << "#  CACHEAUDIT KB call " << ncall << " hit " << naudit << ": value |cached - fresh| " << std::setprecision(6) << std::fabs(last - lastf)
+                  << " (|fresh| " << std::fabs(lastf) << "); lanes " << nl << " |used - fresh| / |fresh|:" << ls.str() << "\n";
+    }
     Kadath::Term_eq action() const override
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -549,6 +667,7 @@ class Ope_kbphi : public Kadath::Ope_eq {
                                  &qt = vd(TT.get_val_t(), d2);
         const int nth = static_cast<int>(tq.size()), nu = static_cast<int>(uq.size());
         const double f = fp(ph) + 2 * fp(ps) + 3 * fp(qb) + 4 * fp(qt);
+        const bool hit_ = (f == fval);                               // round 1363 (STAGEB_CACHE_AUDIT): a value-cache hit
         if (!(f == fval)) {                                      // a new state: the value and the cached point values
             nval++;
             fval = f;
@@ -597,6 +716,9 @@ class Ope_kbphi : public Kadath::Ope_eq {
             res.set_der_d(dv[0]);
             res.set_derivative_lane_count(nl);
             for (int l = 1; l < nl; l++) res.set_der_d(l, dv[l]);
+            if (cache_audit_on() && hit_) audit_kb(TH, TS, TB, TT, ph, ps, qb, qt, nl, &dv);
+        } else if (cache_audit_on() && hit_) {
+            audit_kb(TH, TS, TB, TT, ph, ps, qb, qt, 0, nullptr);
         }
         tcost += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return res;

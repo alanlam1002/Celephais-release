@@ -692,6 +692,18 @@ static double g_lsq_wd1 = 1.0;
 // hybrid's sin^2-weighted mode nt-2 q row is dropped (the plain rows 0..nt-3 stay).  Unknowns unchanged; imposed rows +1 (the least-squares
 // freedom 57 -> 56).  Default off: nothing changes.
 static bool g_qf_pad2 = false;
+// CODE ROUND 463 (research rounds 1363-1365, SOLVER_S5 / S6 realization A, STAGE 2: assembly and rank only; DEFAULT OFF, side build):
+// --qf-u2 -- the d2 trial space QF_2 = z^2 H (z = b/r = (1 - x)/2; deg H <= 14 per angular mode k = 0..7), realised EXACTLY as a column map:
+// z^2 T_i (i <= 14) is a degree-16 polynomial in x, so it lies in the 17 stored radial slots (S = X^2[:, 0:15] / 4 with X multiplication by
+// x - 1 -- no truncation), and Kadath's QF remains the DECODED field, so every row, tangent, Komar term, export and prediction sees QF = z^2 H.
+// The new system (the least-squares step's dense system) is J_new = P J T, g_new = P g with T = S on the 8 x 17 QF d2 columns (identity
+// elsewhere) and P deleting: the 8 d2 tail rows (Eq_bc "multr(QF) = 0"), the six d2 EQFN radial-index-14 tests of modes k = 1..6 (local row
+// k nr' + nr' - 1), and the d2 QP7 pins (QF mode-7 coefficients 0..nr-3); added: 14 pins "QH7 d2 i" on H_7 indices 0..13 (unit rows, the
+// same sign as QP7: residual = H_7,i - 0).  With STAGEB_QFU2_DUMP=FILE the new system is written (labels, residual, nonzero Jacobian, T, the
+// state's H and its fit residual per mode, the d2 mode-8 pad) and the solve is ENDED WITHOUT A STEP (no Newton update; stage 2).
+// --qf-u2-sham: the identical machinery with T = identity and no row edits (S6's identity sham: must reproduce the old system exactly).
+static bool g_qf_u2 = false, g_qf_u2_sham = false;
+static Kadath::Scalar* g_qf_scalar = nullptr;
 // CODE ROUND 463 (research round 1342, remedy (c), TRIAL): --qf-endpoint-f -- ONE least-squares outer row <F, QF(u = 0)> = 0 on QF in the
 // compact domain at u = 1/r = 0, F the seven active QF cosine coefficients of sin^2 7th / sin^2 th (ratio 7:12:10:8:6:4:2, normalized; mode 7,
 // pinned by --qf-pad2, weight 0).  Realised as one Eq_int "QFE F" = sum_j w_j QF(x = 1, th_j) over the domain's theta collocation nodes,
@@ -810,6 +822,155 @@ static void seven_build(Kadath::System_of_eqs& syst, int m, int rank)        // 
     }
     g_seven.built = true;
 }
+// round 1365 (--qf-u2, STAGEB_QFU2_DUMP): the new system J_new = P J T, g_new = P g (+ the H_7 pins), written with labels; rank 0 only
+static void qfu2_dump(const Kadath::System_of_eqs& syst, const std::vector<double>& A, const Kadath::Array<double>& sec, int m, int n, const char* path)
+{
+    const int dtop = syst.get_space().get_nbr_domains() - 1;
+    const Kadath::Domain* d2 = syst.get_space().get_domain(dtop);
+    const int nr = d2->get_nbr_coefs()(0);                               // radial slots in d2 (17)
+    const int nh = nr - 2;                                               // H's coefficients per mode (15)
+    // S: the coefficients of z^2 T_i = (x - 1)^2 T_i / 4, i = 0..nh-1, in T_0..T_{nr-1} (exact: dyadic rationals)
+    auto mul_xm1 = [&](const std::vector<double>& c) {
+        std::vector<double> o(nr, 0.0);
+        for (int j = 0; j < nr; j++) {
+            if (c[j] == 0.0) continue;
+            if (j == 0) o[1] += c[0];
+            else { if (j + 1 < nr) o[j + 1] += 0.5 * c[j]; else if (c[j] != 0.0) throw std::runtime_error("qfu2: truncation in S"); o[j - 1] += 0.5 * c[j]; }
+            o[j] -= c[j];
+        }
+        return o;
+    };
+    std::vector<std::vector<double>> S(nh, std::vector<double>(nr, 0.0));
+    for (int i = 0; i < nh; i++) {
+        std::vector<double> t(nr, 0.0);
+        t[i] = 1.0;
+        t = mul_xm1(mul_xm1(t));
+        for (int j = 0; j < nr; j++) S[i][j] = 0.25 * t[j];
+    }
+    // the columns: QF in d2 (basis_mode = i + k nr, k = 0..7)
+    std::vector<Kadath::ColumnMetadata> cm;
+    syst.classify_columns(cm);
+    if (static_cast<int>(cm.size()) != n) throw std::runtime_error("qfu2: column metadata size");
+    auto trim = [](std::string t) { while (!t.empty() && t.back() == ' ') t.pop_back(); return t; };
+    std::vector<int> qcol(8 * nr, -1);
+    int first_q = -1;
+    for (int c = 0; c < n; c++)
+        if (trim(cm[c].var_name) == "QF" && cm[c].domain == dtop) {
+            const int bm = cm[c].basis_mode;
+            if (bm < 0 || bm >= 8 * nr) throw std::runtime_error("qfu2: QF d2 basis mode out of range");
+            qcol[bm] = c;
+            if (first_q < 0) first_q = c;
+        }
+    for (int b = 0; b < 8 * nr; b++) if (qcol[b] < 0) throw std::runtime_error("qfu2: missing QF d2 column");
+    std::vector<char> isq(n, 0);
+    for (int b = 0; b < 8 * nr; b++) isq[qcol[b]] = 1;
+    // new columns: old order, the QF d2 block replaced at its first position by H (k, i), k-major (or the identity under the sham)
+    struct NC { int old; int k; int i; };
+    std::vector<NC> nc;
+    for (int c = 0; c < n; c++) {
+        if (g_qf_u2_sham || !isq[c]) { nc.push_back({c, -1, -1}); continue; }
+        if (c == first_q) for (int k = 0; k < 8; k++) for (int i = 0; i < nh; i++) nc.push_back({-1, k, i});
+    }
+    // the rows: deletions
+    std::vector<Kadath::System_of_eqs::RowMetadata> rm;
+    syst.classify_equation_row_metadata(rm);
+    const auto& EL = EqListPeek::eqs(syst);
+    const auto& EI = EqListPeek::eqints(syst);
+    std::vector<int> eqfn_cnt(EL.size(), 0);
+    for (const auto& rw : rm)
+        if (rw.equation_type == "Eq_inside" && rw.eq_index >= 0 && rw.dom == dtop && std::get<0>(EL[rw.eq_index]).find("EQFN") != std::string::npos)
+            eqfn_cnt[rw.eq_index]++;
+    std::vector<int> why(m, 0);                                          // 1 tail, 2 EQFN index 14, 3 QP7 d2
+    std::vector<std::string> lab(m);
+    for (const auto& rw : rm) {
+        if (rw.row < 0 || rw.row >= m) continue;
+        std::string nm = rw.equation_type == "Eq_int" ? std::get<0>(EI[rw.eq_index]) : std::get<0>(EL[rw.eq_index]);
+        lab[rw.row] = rw.equation_type + " d" + std::to_string(rw.dom) + " local " + std::to_string(rw.eq_local_row) + " | " + nm;
+        if (g_qf_u2_sham) continue;
+        if (rw.equation_type == "Eq_bc" && rw.dom == dtop && nm.find("multr(QF)") != std::string::npos) why[rw.row] = 1;
+        if (rw.equation_type == "Eq_inside" && rw.dom == dtop && nm.find("EQFN") != std::string::npos) {
+            const int cnt = eqfn_cnt[rw.eq_index];
+            if (cnt % 7 != 0) throw std::runtime_error("qfu2: d2 EQFN rows not 7 modes x nr'");
+            const int nrt = cnt / 7, k = rw.eq_local_row / nrt, mm = rw.eq_local_row % nrt;
+            if (mm == nrt - 1 && k >= 1 && k <= 6) why[rw.row] = 2;
+        }
+        if (rw.equation_type == "Eq_int" && nm.rfind("QP7 " + std::to_string(dtop) + " ", 0) == 0) why[rw.row] = 3;
+    }
+    std::vector<int> keep;
+    int ndel[4] = {0, 0, 0, 0};
+    for (int r = 0; r < m; r++) { if (why[r]) ndel[why[r]]++; else keep.push_back(r); }
+    // the state's H (least squares S^T h = c per mode; the state is in span(S) after conversion) and the d2 mode-8 pad
+    const Kadath::Val_domain& vq = (*g_qf_scalar)(dtop);
+    vq.coef();
+    const Kadath::Array<double>& cf = vq.get_coef_ref();
+    auto coefQ = [&](int i, int k) { Kadath::Index pc(d2->get_nbr_coefs()); pc.set(0) = i; pc.set(1) = k; return cf(pc); };
+    std::vector<std::vector<double>> H(8, std::vector<double>(nh, 0.0));
+    std::vector<double> fitres(8, 0.0);
+    for (int k = 0; k < 8; k++) {
+        std::vector<double> c(nr);
+        for (int i = 0; i < nr; i++) c[i] = coefQ(i, k);
+        // normal equations on a 15 x 15 SPD system of dyadic entries (small, well scaled); residual reported
+        std::vector<double> M(nh * nh, 0.0), rhs(nh, 0.0);
+        for (int a = 0; a < nh; a++) {
+            for (int b = 0; b < nh; b++) for (int j = 0; j < nr; j++) M[a * nh + b] += S[a][j] * S[b][j];
+            for (int j = 0; j < nr; j++) rhs[a] += S[a][j] * c[j];
+        }
+        for (int a = 0; a < nh; a++) {                                    // Gaussian elimination (SPD, no pivoting needed)
+            for (int b = a + 1; b < nh; b++) {
+                const double f = M[b * nh + a] / M[a * nh + a];
+                for (int q = a; q < nh; q++) M[b * nh + q] -= f * M[a * nh + q];
+                rhs[b] -= f * rhs[a];
+            }
+        }
+        for (int a = nh - 1; a >= 0; a--) {
+            double t = rhs[a];
+            for (int q = a + 1; q < nh; q++) t -= M[a * nh + q] * H[k][q];
+            H[k][a] = t / M[a * nh + a];
+        }
+        double r2 = 0, c2 = 0;
+        for (int j = 0; j < nr; j++) { double v = -c[j]; for (int a = 0; a < nh; a++) v += S[a][j] * H[k][a]; r2 += v * v; c2 += c[j] * c[j]; }
+        fitres[k] = std::sqrt(r2);
+    }
+    std::ofstream o(path);
+    o << std::setprecision(17);
+    o << "# round 1365 --qf-u2" << (g_qf_u2_sham ? " (SHAM: identity map, no row edits)" : "") << ": rows " << (static_cast<int>(keep.size()) + (g_qf_u2_sham ? 0 : 14))
+      << " cols " << nc.size() << " (old " << m << " x " << n << "); deleted: tails " << ndel[1] << ", EQFN index-14 " << ndel[2] << ", QP7 d2 " << ndel[3]
+      << "; added pins " << (g_qf_u2_sham ? 0 : 14) << "; d2 nr " << nr << "\n";
+    o << "# C newcol oldcol(-1 = H) k i label | T oldcol newcol value | R newrow oldrow(-1 = pin) label | G newrow value | J newrow newcol value | X oldrow reason label | H k i value | F k fitres | P8 i value\n";
+    for (size_t j = 0; j < nc.size(); j++) {
+        if (nc[j].old >= 0) o << "C " << j << " " << nc[j].old << " -1 -1 " << trim(cm[nc[j].old].var_name) << " d" << cm[nc[j].old].domain << " bm " << cm[nc[j].old].basis_mode << "\n";
+        else {
+            o << "C " << j << " -1 " << nc[j].k << " " << nc[j].i << " H d" << dtop << " k " << nc[j].k << " i " << nc[j].i << "\n";
+            for (int mm = 0; mm < nr; mm++) if (S[nc[j].i][mm] != 0.0) o << "T " << qcol[mm + nc[j].k * nr] << " " << j << " " << S[nc[j].i][mm] << "\n";
+        }
+    }
+    for (int r = 0; r < m; r++) if (why[r]) o << "X " << r << " " << (why[r] == 1 ? "tail" : why[r] == 2 ? "EQFN14" : "QP7d2") << " " << lab[r] << "\n";
+    auto Aat = [&](int r, int c) { return A[static_cast<size_t>(c) * m + r]; };
+    int nrow = 0;
+    for (int r : keep) {
+        o << "R " << nrow << " " << r << " " << lab[r] << "\n";
+        o << "G " << nrow << " " << sec(r) << "\n";
+        for (size_t j = 0; j < nc.size(); j++) {
+            double v = 0;
+            if (nc[j].old >= 0) v = Aat(r, nc[j].old);
+            else for (int mm = 0; mm < nr; mm++) v += Aat(r, qcol[mm + nc[j].k * nr]) * S[nc[j].i][mm];
+            if (v != 0.0) o << "J " << nrow << " " << j << " " << v << "\n";
+        }
+        nrow++;
+    }
+    if (!g_qf_u2_sham)
+        for (int i = 0; i < 14; i++) {
+            o << "R " << nrow << " -1 Eq_int d" << dtop << " local 0 | QH7 " << dtop << " " << i << "\n";
+            o << "G " << nrow << " " << H[7][i] << "\n";
+            for (size_t j = 0; j < nc.size(); j++) if (nc[j].old < 0 && nc[j].k == 7 && nc[j].i == i) o << "J " << nrow << " " << j << " 1\n";
+            nrow++;
+        }
+    for (int k = 0; k < 8; k++) { for (int i = 0; i < nh; i++) o << "H " << k << " " << i << " " << H[k][i] << "\n"; o << "F " << k << " " << fitres[k] << "\n"; }
+    for (int i = 0; i < nr; i++) o << "P8 " << i << " " << coefQ(i, 8) << "\n";
+    std::cout << "#  --qf-u2" << (g_qf_u2_sham ? " (sham)" : "") << ": new system " << nrow << " x " << nc.size() << " written to " << path
+              << " (deleted tails " << ndel[1] << ", EQFN index-14 " << ndel[2] << ", QP7 d2 " << ndel[3] << "); NO step (stage 2)\n";
+}
+
 static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int it, int rank)
 {
     if (g_sb_pre) g_sb_pre();
@@ -907,6 +1068,11 @@ static bool app_lsq(Kadath::System_of_eqs& syst, double prec, double& err, int i
     }
     if (g_qf_seven && rank == 0)                                    // research round 1345 (1): the seven-test rows, every column
         for (int c = 0; c < n; c++) seven_apply(&A[static_cast<size_t>(c) * m]);
+    if (g_qf_u2 && std::getenv("STAGEB_QFU2_DUMP")) {                // round 1365 (stage 2): the new system written; NO step
+        if (rank == 0) qfu2_dump(syst, A, sec, m, n, std::getenv("STAGEB_QFU2_DUMP"));
+        MPI_Barrier(MPI_COMM_WORLD);
+        return true;
+    }
     Kadath::Array<double> X(n);
     std::vector<double> R0(m, 1.0);
     double phi0 = 0;
@@ -2276,6 +2442,8 @@ int main(int argc, char** argv)
         else if (k == "--eq-axis-row") g_eq_axis_row = true;
         else if (k == "--eq-axis-swap") g_eq_axis_swap = true;
         else if (k == "--qf-pad2") g_qf_pad2 = true;
+        else if (k == "--qf-u2") g_qf_u2 = true;                      // round 1365 (stage 2), default off
+        else if (k == "--qf-u2-sham") { g_qf_u2 = true; g_qf_u2_sham = true; }
         else if (k == "--qf-endpoint-f") g_qf_endF = true;
         else if (k == "--eqfn-plain-top") g_eqfn_plain_top = true;      // research round 1342: measurement only
         else if (k == "--qf-seven-test") g_qf_seven = true;             // research round 1345 (1): the seven-test projection trial
@@ -2653,6 +2821,7 @@ int main(int argc, char** argv)
     const double C = 3.0 * std::sqrt(3.0) * M * M / 4.0;
 
     Scalar PS(space), PH(space), QF(space), BR(space), BT(space), QB(space);
+    g_qf_scalar = &QF;                                                // round 1365 (--qf-u2): the decoded d2 QF read by qfu2_dump
 #ifdef TRUMPET_CHI_UNKNOWN
     // chi promoted to an unknown (research round 554 ruling 1).  Seeded from the
     // product AFTER the defs are registered -- see the CH seed block below --
@@ -6452,6 +6621,25 @@ int main(int argc, char** argv)
 #endif
         Kadath::Array<double> bb(syst.sec_member());
 #ifdef TRUMPET_BULK2
+        if (std::getenv("STAGEB_CACHE_AUDIT_PAIR")) {   // round 1363 (cache audit; default off): a SECOND state (an --ff-state file: S lines set nodes),
+            // evaluated in the same process after the first -- the colliding-pair test of the horizon / axial caches (STAGEB_CACHE_AUDIT=1 logs)
+            std::map<std::string, Scalar*> tgt2 = {{"PS", &PS}, {"PH", &PH}, {"QF", &QF}, {"BR", &BR}, {"BT", &BT}, {"QB", &QB}};
+            std::ifstream fs2(std::getenv("STAGEB_CACHE_AUDIT_PAIR"));
+            std::string kind2, F2;
+            int d2_, i2_, j2_, nl2 = 0;
+            double v2_;
+            while (fs2 >> kind2 >> F2 >> d2_ >> i2_ >> j2_ >> v2_) {
+                Index ix(space.get_domain(d2_)->get_nbr_points());
+                ix.set(0) = i2_; ix.set(1) = j2_;
+                const double old2 = (*tgt2.at(F2))(d2_)(ix);
+                tgt2.at(F2)->set_domain(d2_).set(ix) = kind2 == "M" ? old2 * (1.0 + v2_) : (kind2 == "S" ? v2_ : old2 + v2_);
+                nl2++;
+            }
+            const Kadath::Array<double> bb2(syst.sec_member());
+            double mx2 = 0;
+            for (int r = 0; r < bb2.get_size(0); r++) mx2 = std::max(mx2, std::fabs(bb2(r)));
+            if (rank == 0) std::cout << "#  CACHEAUDIT PAIR: second state (" << nl2 << " nodes) evaluated in the same process; max|R2| " << std::setprecision(6) << mx2 << "\n";
+        }
         if (!pv2resid.empty() && rank == 0) {      // ⚠ ROUND 359 (gates P1-P2): every row, Kadath's classification of it
             std::vector<Kadath::System_of_eqs::RowMetadata> rmeta;
             syst.classify_equation_row_metadata(rmeta);

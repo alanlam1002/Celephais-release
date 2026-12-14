@@ -38,6 +38,8 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
+#include <fstream>
+#include <mpi.h>
 #include <iostream>
 #include <vector>
 #if defined(TRUMPET_STAGEB_NG10)
@@ -180,6 +182,26 @@ inline bool cache_audit_on()
 {
     static const int v = [] { const char* e = std::getenv("STAGEB_CACHE_AUDIT"); return (e && std::string(e) == "1") ? 1 : 0; }();
     return v == 1;
+}
+
+// round 1371 (research round 1371, cache-audit follow-up; side build, DEFAULT OFF): with STAGEB_CACHE_AUDIT=1 and STAGEB_CACHE_AUDIT_DUMP=FILE,
+// rank 0 writes the raw horizon basis at every value rebuild (REB: the rows w, their sectors and row scales sc, r_H, the values), a count at
+// every derivative-lane build (LB), and at sampled cache hits (AUD: the first 200 and every 1000th) the cached and the FRESH w / sc / values /
+// lanes / r_H, so the span, the basis and the lanes can be aligned offline (principal angles, the mapping of the cached rows onto the fresh
+// ones with the actual row scales, by sector; root drift).  Unset: nothing here runs.
+inline std::ofstream* cache_audit_dump()
+{
+    static std::ofstream* f = [] {
+        const char* e = std::getenv("STAGEB_CACHE_AUDIT_DUMP");
+        int ini = 0, rk = 0;
+        MPI_Initialized(&ini);
+        if (ini) MPI_Comm_rank(MPI_COMM_WORLD, &rk);
+        if (!e || !cache_audit_on() || rk != 0) return static_cast<std::ofstream*>(nullptr);
+        auto* o = new std::ofstream(e);
+        *o << std::setprecision(17);
+        return o;
+    }();
+    return f;
 }
 
 struct HZShared {
@@ -468,6 +490,28 @@ struct HZShared {
             }
         return out;
     }
+    void dump_basis(std::ofstream& o, const char* tg, const std::vector<std::vector<double>>& w_, const std::vector<int>& sec_,
+                    const std::vector<double>& sc_, const std::vector<double>& v_, const std::vector<double>& rh_) const
+    {
+        for (size_t q = 0; q < w_.size(); q++) {
+            o << tg << "W " << q << " " << (q < sec_.size() ? sec_[q] : -1) << " " << (q < sc_.size() ? sc_[q] : 0.0);
+            for (double x : w_[q]) o << " " << x;
+            o << "\n";
+        }
+        o << tg << "V";
+        for (double x : v_) o << " " << x;
+        o << "\n" << tg << "R";
+        for (double x : rh_) o << " " << x;
+        o << "\n";
+    }
+    void dump_lanes(std::ofstream& o, const char* tg, const std::vector<std::vector<double>>& L) const
+    {
+        for (size_t q = 0; q < L.size(); q++) {
+            o << tg << "L " << q;
+            for (double x : L[q]) o << " " << x;
+            o << "\n";
+        }
+    }
     void audit_hit(int nl, bool newder)
     {
         naudit++;
@@ -480,8 +524,21 @@ struct HZShared {
         const auto nker_s = nker;
         const double drH_s = drH, tbuild_s = tbuild, xHspread_s = xHspread, fres_s = fres;
         const long nbuild_s = nbuild;
+        const auto w_s = w;                                       // round 1371: the snapshot completed (w, rowsec, sc, built, nfallback)
+        const auto rowsec_s = rowsec;
+        const auto sc_s = sc;
+        const bool built_s = built;
+        const long nfallback_s = nfallback;
         const std::vector<std::vector<double>> used = (nl > 0) ? (newder ? lanes_from(T, nl, G_s) : dval) : std::vector<std::vector<double>>();
         rebuild(T);
+        if (std::ofstream* od = cache_audit_dump()) {             // round 1371: sampled raw dump (cached vs fresh)
+            if (naudit <= 200 || naudit % 1000 == 0) {
+                *od << "AUD " << naudit << " " << ncall << " " << nbuild_s << " " << nl << " " << (newder ? 1 : 0) << "\n";
+                dump_basis(*od, "C", w_s, rowsec_s, sc_s, val_s, rH_s);
+                dump_basis(*od, "F", w, rowsec, sc, val, rH);
+                if (nl > 0) { dump_lanes(*od, "C", used); dump_lanes(*od, "F", lanes_from(T, nl, G)); }
+            }
+        }
         double dv = 0, vm = 0;
         for (size_t q = 0; q < val.size(); q++) { dv = std::max(dv, std::fabs(val[q] - val_s[q])); vm = std::max(vm, std::fabs(val[q])); }
         std::ostringstream ls;
@@ -502,6 +559,7 @@ struct HZShared {
         rH = rH_s; val = val_s; G = G_s; A0 = A0_s; B0 = B0_s; C0 = C0_s; Ab = Ab_s; xith = xith_s; rHprev = rHprev_s;
         nodesv = nodesv_s; drHhist = drHhist_s; svmin = svmin_s; Jt = Jt_s; nker = nker_s;
         drH = drH_s; tbuild = tbuild_s; xHspread = xHspread_s; fres = fres_s; nbuild = nbuild_s;
+        w = w_s; rowsec = rowsec_s; sc = sc_s; built = built_s; nfallback = nfallback_s;
     }
     // called by every horizon-row Ope: rebuild on a new state, derivative lanes on new lanes
     void sync()
@@ -524,7 +582,15 @@ struct HZShared {
         std::vector<Kadath::Term_eq> T;
         T.reserve(36);
         for (auto& o : jet) T.push_back(o->action());
-        if (newval) { rebuild(T); fval = f; }
+        if (newval) {
+            rebuild(T); fval = f;
+            if (std::ofstream* od = cache_audit_dump()) {          // round 1371: every value rebuild's basis
+                *od << "REB " << nbuild << " " << ncall << "\n";
+                dump_basis(*od, "B", w, rowsec, sc, val, rH);
+            }
+        }
+        if (nl > 0 && newder)
+            if (std::ofstream* od = cache_audit_dump()) *od << "LB " << nbuild << " " << ncall << " " << nl << "\n";
         if (nl > 0 && newder) {
             const auto t0 = std::chrono::steady_clock::now();
             const int nrow = static_cast<int>(w.size());

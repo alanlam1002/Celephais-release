@@ -5171,7 +5171,9 @@ int main(int argc, char** argv)
         // dth, so with KG = psi^2 d_r alpha - psi^6 e^{2q} (K^r_r beta^r + K^r_th beta^th) the row is integ(KG) = 4 pi M.
         // K_ij = (D_i beta_j + D_j beta_i) / (2 alpha):  K^r_r = (beta^r d_r ln g + beta^th d_th ln g + 2 d_r beta^r) /
         // (2 alpha), K^r_th = (d_th beta^r + r^2 d_r beta^th) / (2 alpha), g = psi^4 e^{2q}, psi^2 = PS, alpha = PH / PS,
-        // q = sin^2 th QF.  K^r_phi beta^phi (J^2) is NOT carried (step 2, J = 0; research round 664).
+        // q = sin^2 th QF.  K^r_phi beta^phi (J^2) is not in THIS part (step 2, J = 0; research round 664); with --komar-betaphi (round 347;
+        // passed by every production solve, n3b_linthroat.solve) it is carried as one more part of the same Eq_int row (Ope_kbphi, below).
+        // (Comment corrected, research round 1357: it read "NOT carried".)
         // integ() is a SCALAR term; `* ones` makes it a field whose mode-0 coefficient is the integral.
         if (komar) {
             const char* kd[] = {

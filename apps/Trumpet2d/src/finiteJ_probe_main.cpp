@@ -192,6 +192,7 @@ struct EqIntAdd : Kadath::System_of_eqs {
 #define SBE_EVAL sbe::Eval
 #endif
 #include "stageB_horizon.hpp"     // round 347: sub-step (iv), the live horizon rows and Komar's beta^phi
+#include "stageB_regq_kadath.hpp"  // round 1377 (SOLVER_S10, side build): the regularized d2 q-test block, --regq (default off)
 #include "pv2_ops.hpp"            // round 357: puncture v2 phase 2a -- the expm1 user operator (`expmone`) and its gate
 struct SBShared {
     SBE_EVAL ev;
@@ -703,6 +704,7 @@ static bool g_qf_pad2 = false;
 // state's H and its fit residual per mode, the d2 mode-8 pad) and the solve is ENDED WITHOUT A STEP (no Newton update; stage 2).
 // --qf-u2-sham: the identical machinery with T = identity and no row edits (S6's identity sham: must reproduce the old system exactly).
 static bool g_qf_u2 = false, g_qf_u2_sham = false;
+static bool g_regq = false;                                      // round 1377 (SOLVER_S10, author-approved side build): --regq, default off
 static Kadath::Scalar* g_qf_scalar = nullptr;
 // CODE ROUND 463 (research round 1342, remedy (c), TRIAL): --qf-endpoint-f -- ONE least-squares outer row <F, QF(u = 0)> = 0 on QF in the
 // compact domain at u = 1/r = 0, F the seven active QF cosine coefficients of sin^2 7th / sin^2 th (ratio 7:12:10:8:6:4:2, normalized; mode 7,
@@ -2443,6 +2445,7 @@ int main(int argc, char** argv)
         else if (k == "--eq-axis-swap") g_eq_axis_swap = true;
         else if (k == "--qf-pad2") g_qf_pad2 = true;
         else if (k == "--qf-u2") g_qf_u2 = true;                      // round 1365 (stage 2), default off
+        else if (k == "--regq") g_regq = true;                        // round 1377 (SOLVER_S10), default off
         else if (k == "--qf-u2-sham") { g_qf_u2 = true; g_qf_u2_sham = true; }
         else if (k == "--qf-endpoint-f") g_qf_endF = true;
         else if (k == "--eqfn-plain-top") g_eqfn_plain_top = true;      // research round 1342: measurement only
@@ -5121,6 +5124,10 @@ int main(int argc, char** argv)
                     // being radial commutes -- at mode nt-2 only: two Eq_inside_window registrations with complementary COS_EVEN masks.
                     // The row count is production's (nt-1 tested modes per radial index).
                     if (std::string(ename) == "EQFN") eqaxis_lhs[d] = lhs;      // round 423: --eq-axis-row reads the registered lhs
+                    if (g_regq && d == dtop && std::string(ename) == "EQFN") {   // round 1377 (S10): replaced by the regularized block
+                        if (rank == 0) std::cout << "#  --regq: the d" << d << " EQFN rows are NOT registered (replaced by the regularized S10 block)\n";
+                        continue;
+                    }
                     if (eqfnhybrid && std::string(ename) == "EQFN") {
                         syst.add_eq_inside_window(d, (lhs + " = 0").c_str(), 0, ntheta - 3);
                         if (!g_eqfn_groups_out.empty()) syst.add_def(d, ("LHSQ = " + lhs).c_str());   // research round 1342 (measurement)
@@ -6515,6 +6522,18 @@ int main(int argc, char** argv)
                 const int nr = dm->get_nbr_coefs()(0);
                 const int imax = d == 0 ? nr - 2 : nr - 3;
                 for (int i = 0; i <= imax; i++) {
+        if (g_regq) {                     // round 1377 (SOLVER_S10, author-approved side build): the regularized d2 q-test block,
+                                          // registered AFTER the defect store's rows (positional) -- raw EQFN: no stored defect
+            static std::unique_ptr<rq::RQShared> rqshared;
+            rqshared.reset(new rq::RQShared);
+            rqshared->init(&syst, dtop, t.doms[dtop].r_int, havejj ? jjoverride : 0.0);
+            rqshared->sync();
+            for (std::size_t q = 0; q < rqshared->val.size(); q++)
+                EqIntAdd::add_sum(syst, dtop, rqshared->labels[q], {new rq::Ope_rq(&syst, rqshared.get(), static_cast<int>(q))});
+            if (rank == 0)
+                std::cout << "#  --regq: " << rqshared->val.size() << " regularized d" << dtop << " rows (S10: k0 14 + end, k1 c1..14, k2..6 c0..12 + end, border R_7(0)), face b = "
+                          << std::setprecision(17) << t.doms[dtop].r_int << ", J = " << (havejj ? jjoverride : 0.0) << "\n";
+        }
                     Index pc(dm->get_nbr_coefs());
                     pc.set(0) = i;
                     pc.set(1) = ntheta - 2;
